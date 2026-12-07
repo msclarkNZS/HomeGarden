@@ -468,12 +468,13 @@ function sectionCountLabel(s, all) {
 // ===================== persistence & helpers ======================
 // Bump APP_BUILD on every deploy — it's shown in the header & settings so you
 // can confirm the live site has refreshed to the latest version.
-const APP_BUILD = "2026-06-25 · build 150";
+const APP_BUILD = "2026-12-07 · build 151";
 const BUILD_NUM = Number((APP_BUILD.match(/build (\d+)/) || [])[1]) || 0;
 // SCHEMA_VERSION: raise this whenever saved data changes shape in a way an OLDER copy of the app would mangle (a new kind of area,
 // a new nesting rule…). Every save is stamped with it; a copy of the app that meets data from a newer layout refuses to save over it.
-// 1 = everything up to the scattered-trees area; 2 = scattered-trees area + chicken zones.
-const SCHEMA_VERSION = 2;
+// 1 = everything up to the scattered-trees area; 2 = scattered-trees area + chicken zones;
+// 3 = breakfence breaks inside paddocks (only stamped when a paddock actually has breaks, so older copies aren't locked out for nothing).
+const SCHEMA_VERSION = 3;
 const KEY = "glenbrook-garden:v2";
 const uid = () => Math.random().toString(36).slice(2, 9);
 const isoOf = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
@@ -585,13 +586,14 @@ function normalize(d) {
   { const _td = todayISO(); base.snoozes = Object.fromEntries(Object.entries(base.snoozes || {}).filter(([, v]) => typeof v === "string" && v >= _td)); }
   base.viewMode = base.viewMode || "auto"; base.phoneLanding = base.phoneLanding || "season";
   base.sections = pruneEmptyMobs(base.sections);
+  base.sections = base.sections.map((s) => (s.kind === "paddock" && s.breaks) ? { ...s, breaks: cleanBreakList(s.breaks) } : s);
   return base;
 }
 
 // ---- version guard: stop an out-of-date copy of the app from saving over data a newer copy has written ----
 const schemaOf = (d) => Number(d && d.schemaVersion) || 1;
 const buildOf = (d) => Number(d && d.savedByBuild) || 0;
-const stampOf = (d) => ({ ...d, schemaVersion: SCHEMA_VERSION, savedByBuild: BUILD_NUM });
+const stampOf = (d) => ({ ...d, schemaVersion: hasBreaks(d) ? 3 : 2, savedByBuild: BUILD_NUM });
 // hard = the data uses a newer layout than this copy understands (opening + saving it could scramble it)
 // soft = saved by a newer build, but a layout we understand
 function versionStatus(d) {
@@ -713,6 +715,41 @@ const realOf = (boxW, boxH, parent) => (parent && parent.w && parent.l)
 // floor is 0.2% of the parent (not 2%) — on a big property 2% is ~2.5 m, which silently stopped small gardens/beds being sized down
 const boxFromReal = (real, parent) => ({ w: clamp((real.w || 0) / parent.w * 100, 0.2, 100), h: clamp((real.l || 0) / parent.l * 100, 0.2, 100) });
 const dimLabel = (r) => r ? `${r.w}×${r.l}m` : null;
+
+// ---- breakfence: temporary strips of fresh pasture inside a paddock -------------------------------------------------
+// A "break" is a polygon (corner points as % of the paddock, so any outline works). Stock live in the paddock as normal; each break
+// records the passes when the fence was on it. One break is grazed at a time (one mob per paddock).
+// Stored on the paddock: section.breaks = [{ id, name, pts:[[x,y]…], planDays, passes:[{ in, out|null, head }] }]
+const daysBetween = (a, b) => Math.round((new Date(dayStr(b)) - new Date(dayStr(a))) / 86400000);
+const polyArea = (pts) => { let s = 0; for (let i = 0; i < pts.length; i++) { const [x1, y1] = pts[i], [x2, y2] = pts[(i + 1) % pts.length]; s += x1 * y2 - x2 * y1; } return Math.abs(s) / 2 / 10000; }; // fraction of the paddock
+const polyCentre = (pts) => {
+  let a = 0, cx = 0, cy = 0;
+  for (let i = 0; i < pts.length; i++) { const [x1, y1] = pts[i], [x2, y2] = pts[(i + 1) % pts.length]; const f = x1 * y2 - x2 * y1; a += f; cx += (x1 + x2) * f; cy += (y1 + y2) * f; }
+  if (Math.abs(a) < 1e-6) return [pts.reduce((s, p) => s + p[0], 0) / pts.length, pts.reduce((s, p) => s + p[1], 0) / pts.length];
+  return [cx / (3 * a), cy / (3 * a)];
+};
+const lastPass = (b) => { const ps = b.passes || []; return ps.length ? ps[ps.length - 1] : null; };
+const breakState = (b) => { const l = lastPass(b); return !l ? "planned" : l.out ? "grazed" : "active"; };
+const breakLastOut = (b) => { const ps = (b.passes || []).filter((p) => p.out); return ps.length ? ps[ps.length - 1].out : null; };
+const activeBreak = (s) => (s.breaks || []).find((b) => breakState(b) === "active") || null;
+const breakDay = (b, today = todayISO()) => { const l = lastPass(b); return l && !l.out ? daysBetween(l.in, today) + 1 : 0; };
+// days until the planned move (negative = overdue); null when no plan is set
+const breakDueIn = (b, today = todayISO()) => { const l = lastPass(b); return (l && !l.out && b.planDays) ? daysBetween(today, addDays(dayStr(l.in), b.planDays)) : null; };
+const breakLabel = (s, today = todayISO()) => { const b = activeBreak(s); return b ? `${b.name} · day ${breakDay(b, today)}${b.planDays ? ` of ${b.planDays}` : ""}` : null; };
+// tidy saved breaks: drop shapeless ones, clamp corners, and make sure only ONE pass is open (two devices could have both started a break)
+const cleanBreakList = (list) => {
+  const out = (Array.isArray(list) ? list : []).map((b) => ({
+    id: b.id || uid(), name: b.name || "Break",
+    pts: (Array.isArray(b.pts) ? b.pts : []).filter((p) => Array.isArray(p) && Number.isFinite(p[0]) && Number.isFinite(p[1])).map((p) => [clamp(p[0], 0, 100), clamp(p[1], 0, 100)]),
+    planDays: Number(b.planDays) > 0 ? Math.round(Number(b.planDays)) : null,
+    passes: (Array.isArray(b.passes) ? b.passes : []).filter((p) => p && p.in).map((p) => ({ in: dayStr(p.in), out: p.out ? dayStr(p.out) : null, head: Number(p.head) || 0 })),
+  })).filter((b) => b.pts.length >= 3);
+  const open = out.filter((b) => breakState(b) === "active");
+  if (open.length > 1) { const keep = open.reduce((a, b) => (lastPass(b).in > lastPass(a).in ? b : a)); const stop = lastPass(keep).in;
+    return out.map((b) => (b !== keep && breakState(b) === "active") ? { ...b, passes: b.passes.map((p, i) => i === b.passes.length - 1 ? { ...p, out: stop } : p) } : b); }
+  return out;
+};
+const hasBreaks = (d) => ((d && d.sections) || []).some((s) => (s.breaks || []).length);
 
 function resizeImage(file, maxDim = 1280) {
   return new Promise((res, rej) => {
@@ -1783,7 +1820,7 @@ function Overview({ data, setData, setNav, setSel, viewDate, setViewDate, displa
                 const bd = (k.uses === "stock" || k.uses === "zone") ? areaBadges(data.sections, s) : [];
                 const bm = k.uses === "beds" ? bedAreaM2(s, secReal) : null;
                 const badgeText = bd.map((b) => `${b.emoji} ${b.n}`).join("   ");
-                const detail = k.uses === "stock" ? (bd.length ? badgeText : "empty") : k.uses === "zone" ? `${sectionCountLabel(s, data.sections).text}${bd.length ? "   " + badgeText : ""}` : `${sectionCountLabel(s, data.sections).text}${bm ? ` · ${bm} m² of beds` : ""}`;
+                const detail = k.uses === "stock" ? ((bd.length ? badgeText : "empty") + (breakLabel(s) ? `   ·  ${breakLabel(s)}` : "")) : k.uses === "zone" ? `${sectionCountLabel(s, data.sections).text}${bd.length ? "   " + badgeText : ""}` : `${sectionCountLabel(s, data.sections).text}${bm ? ` · ${bm} m² of beds` : ""}`;
                 const on = editMode && editSel === s.id;
                 return (
                   <React.Fragment key={s.id}>
@@ -2327,6 +2364,215 @@ function SectionView({ data, setData, section, setNav, sel, setSel, viewDate, se
 }
 
 // edit mode only selects things; to reposition the selected item you press Move, and only that item can then be dragged
+// ===================== paddock breaks (breakfence) =====================
+const BREAK_STYLE = {
+  planned: { fill: "rgba(124,154,120,.16)", stroke: "#26412F" },
+  active:  { fill: "rgba(51,80,63,.42)",   stroke: "#33503F" },
+  grazed:  { fill: "rgba(194,119,46,.30)", stroke: "#C2772E" },
+};
+const restText = (lastOut, today) => { if (!lastOut) return ""; const n = daysBetween(lastOut, today); return n <= 0 ? "grazed today" : `rested ${n} day${n === 1 ? "" : "s"}`; };
+
+function PaddockBreaks({ data, setData, section }) {
+  const wrapRef = useRef(null);
+  const breaks = section.breaks || [];
+  const [open, setOpen] = useState(() => breaks.length > 0);
+  const [selId, setSelId] = useState(null);
+  const [draft, setDraft] = useState(null);           // null | { pts: [[x,y]…], redoId: id | null } — corners being tapped in
+  const [adjust, setAdjust] = useState(false);        // corner dots on the selected break are draggable
+  const [rect, setRect] = useState({ open: false, w: "", l: "" });
+  const [zoom, setZoom] = useState(1);
+  const upd = (fn) => setData((d) => ({ ...d, sections: d.sections.map((s) => s.id === section.id ? { ...s, breaks: fn(s.breaks || []) } : s) }));
+  const drag = useDrag(wrapRef, (id, p) => { const [bid, i] = String(id).split("|"); const k = Number(i);
+    upd((bs) => bs.map((b) => b.id === bid ? { ...b, pts: b.pts.map((q, j) => j === k ? [Math.round(p.x * 10) / 10, Math.round(p.y * 10) / 10] : q) } : b)); });
+
+  const today = todayISO();
+  const pr = realOf(section.w, section.h, data.dimM);
+  const head = (section.mobs || []).reduce((n, m) => n + mobHead(m), 0);
+  const m2Of = (b) => pr ? Math.round(polyArea(b.pts) * pr.w * pr.l) : null;
+  const pctOf = (b) => Math.round(polyArea(b.pts) * 1000) / 10;
+  const act = activeBreak(section);
+  const sel = breaks.find((b) => b.id === selId) || null;
+  const nextPlanned = (fromId) => { const planned = breaks.filter((b) => breakState(b) === "planned"); const i = breaks.findIndex((b) => b.id === fromId);
+    return breaks.slice(i + 1).find((b) => breakState(b) === "planned") || planned[0] || null; };
+  const nextB = act ? nextPlanned(act.id) : null;
+  const ar = (data.bg && data.bgAR) ? (section.w / section.h) * data.bgAR : (pr ? pr.w / pr.l : 4 / 3);
+  const north = section.north ?? data.north ?? 0;
+  const hemi = (data.place || DEFAULT_PLACE).hemisphere;
+  const k = SECTION_KINDS[section.kind];
+
+  // put the fence on a break: the break that had it is closed today, this one opens today
+  const startOn = (id) => upd((bs) => bs.map((b) => { const l = lastPass(b); const isOpen = !!l && !l.out;
+    if (b.id === id) return isOpen ? b : { ...b, passes: [...(b.passes || []), { in: today, out: null, head }] };
+    return isOpen ? { ...b, passes: b.passes.map((p, i) => i === b.passes.length - 1 ? { ...p, out: today } : p) } : b; }));
+  const endAll = () => upd((bs) => bs.map((b) => { const l = lastPass(b); return (l && !l.out) ? { ...b, passes: b.passes.map((p, i) => i === b.passes.length - 1 ? { ...p, out: today } : p) } : b; }));
+  const patchB = (id, p) => upd((bs) => bs.map((b) => b.id === id ? { ...b, ...p } : b));
+  const moveFence = () => { if (nextB) { startOn(nextB.id); setSelId(nextB.id); } else endAll(); setAdjust(false); };
+
+  const begin = (redoId = null) => { setDraft({ pts: [], redoId }); setSelId(redoId); setAdjust(false); setRect((r) => ({ ...r, open: false })); setOpen(true); };
+  const finishDraft = () => { if (!draft || draft.pts.length < 3) return; const pts = draft.pts;
+    if (draft.redoId) { patchB(draft.redoId, { pts }); setSelId(draft.redoId); }
+    else { const nb = { id: uid(), name: `Break ${breaks.length + 1}`, pts, planDays: null, passes: [] }; upd((bs) => [...bs, nb]); setSelId(nb.id); }
+    setDraft(null); };
+  const snap = (v) => (v <= 2 ? 0 : v >= 98 ? 100 : v); // corners tapped near the paddock edge land exactly on it
+  const tapMap = (e) => {
+    if (!draft) { setSelId(null); setAdjust(false); return; }
+    const r = wrapRef.current.getBoundingClientRect(); if (!r.width || !r.height) return;
+    const x = snap(clamp(((e.clientX - r.left) / r.width) * 100, 0, 100)), y = snap(clamp(((e.clientY - r.top) / r.height) * 100, 0, 100));
+    setDraft((d) => d ? { ...d, pts: [...d.pts, [Math.round(x * 10) / 10, Math.round(y * 10) / 10]] } : d);
+  };
+  const addRect = () => { const w = Number(rect.w), l = Number(rect.l); if (!pr || !(w > 0) || !(l > 0)) return;
+    const fw = Math.round(clamp(w / pr.w * 100, 1, 100) * 10) / 10, fh = Math.round(clamp(l / pr.l * 100, 1, 100) * 10) / 10;
+    const bottoms = breaks.flatMap((b) => b.pts.map((p) => p[1])); const y0 = bottoms.length ? Math.max(...bottoms) : 0; const y = y0 + fh <= 100.05 ? y0 : 0;
+    const nb = { id: uid(), name: `Break ${breaks.length + 1}`, pts: [[0, y], [fw, y], [fw, y + fh], [0, y + fh]], planDays: null, passes: [] };
+    upd((bs) => [...bs, nb]); setSelId(nb.id); setRect({ open: false, w: "", l: "" }); };
+
+  const dueTxt = (b) => { const n = breakDueIn(b, today); if (n === null) return null; return n > 0 ? `move due in ${n} day${n === 1 ? "" : "s"}` : n === 0 ? "move due today" : `overdue by ${-n} day${n === -1 ? "" : "s"}`; };
+  const nameInput = { fontFamily: "inherit", fontSize: 13, fontWeight: 600, color: C.fernDk, border: "none", borderBottom: `1px solid ${C.line}`, background: "transparent", outline: "none", flex: "1 1 110px", minWidth: 0 };
+  const hint = { fontSize: 11.5, color: C.harvest, fontWeight: 600, margin: "0 0 8px" };
+  const actDue = act ? dueTxt(act) : null;
+
+  return (
+    <div style={{ ...card, padding: 0, marginBottom: 14, overflow: "hidden" }}>
+      <button onClick={() => setOpen(!open)} style={{ width: "100%", textAlign: "left", cursor: "pointer", border: "none", display: "flex", alignItems: "center", gap: 8, padding: "11px 12px", background: open ? hexA(k.color, .12) : "transparent" }}>
+        <Fence size={17} color={k.color} />
+        <span style={{ flex: 1, fontSize: 14, fontWeight: 700, color: C.fernDk }}>Breakfence breaks{breaks.length ? ` · ${breaks.length}` : ""}</span>
+        {act && <span style={{ ...chip, fontSize: 11, background: hexA(C.fern, .14), color: C.fernDk, border: "none" }}>{breakLabel(section, today)}</span>}
+        <span style={{ color: C.fern, fontSize: 15 }}>{open ? "▾" : "▸"}</span>
+      </button>
+      {open && <div style={{ padding: "4px 12px 14px" }}>
+        {/* what's happening right now */}
+        <div style={{ background: C.panel2, border: `1px solid ${C.line}`, borderRadius: 10, padding: "9px 11px", marginBottom: 10 }}>
+          {act ? (<>
+            <div style={{ fontSize: 13.5, fontWeight: 700, color: C.fernDk }}>Grazing {act.name} · day {breakDay(act, today)}{act.planDays ? ` of ${act.planDays}` : ""}</div>
+            <div style={{ fontSize: 12, color: C.muted, marginTop: 2 }}>
+              since {fmtDate(lastPass(act).in)}{m2Of(act) ? ` · ${m2Of(act)} m²` : ""}{(lastPass(act).head && m2Of(act)) ? ` · ${Math.round(m2Of(act) / lastPass(act).head * 10) / 10} m² per animal` : ""}
+              {actDue && <> · <strong style={{ color: breakDueIn(act, today) < 0 ? C.beet : C.harvest }}>{actDue}</strong></>}
+            </div>
+            {head === 0 && <div style={{ fontSize: 12, color: C.beet, marginTop: 4 }}>No animals are in this paddock right now.</div>}
+            <div style={{ display: "flex", gap: 8, marginTop: 8, flexWrap: "wrap" }}>
+              <ConfirmButton onConfirm={moveFence} style={btn(C.fern)} armedLabel={nextB ? `Move fence to ${nextB.name}?` : "Finish grazing?"}>{nextB ? `Move the fence → ${nextB.name}` : "Finish grazing (no break left)"}</ConfirmButton>
+              {nextB && <ConfirmButton onConfirm={() => { endAll(); setAdjust(false); }} style={btnOutline(C.soil)} armedLabel="End grazing?">End grazing</ConfirmButton>}
+            </div>
+          </>) : (
+            <div style={{ fontSize: 12.5, color: C.muted, lineHeight: 1.5 }}>{breaks.length ? "No break is being grazed. Tap a break below and choose “Start grazing here”." : "No breaks yet. Draw the strips you plan to graze in turn, then move the fence from one to the next."}</div>
+          )}
+        </div>
+
+        {/* add controls */}
+        {draft ? (
+          <div style={{ marginBottom: 8 }}>
+            <p style={hint}>{draft.redoId ? "Redrawing — " : ""}Tap each corner of the break around its edge{draft.pts.length ? ` (${draft.pts.length} so far)` : ""}. Corners near the paddock edge snap to it.</p>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <button onClick={finishDraft} disabled={draft.pts.length < 3} style={{ ...btn(C.fern), opacity: draft.pts.length < 3 ? .4 : 1 }}><Check size={14} /> Finish shape</button>
+              <button onClick={() => setDraft((d) => ({ ...d, pts: d.pts.slice(0, -1) }))} disabled={!draft.pts.length} style={{ ...btnOutline(C.fern), opacity: draft.pts.length ? 1 : .4 }}>Undo corner</button>
+              <button onClick={() => setDraft(null)} style={btnOutline(C.beet)}><X size={14} /> Cancel</button>
+            </div>
+          </div>
+        ) : (
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
+            <button onClick={() => begin(null)} style={btn(k.color)}><Plus size={14} /> Draw break</button>
+            {pr && <button onClick={() => setRect((r) => ({ ...r, open: !r.open }))} style={btnOutline(C.fern)}><Plus size={14} /> Rectangle</button>}
+          </div>
+        )}
+        {!draft && rect.open && pr && (
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", background: C.panel, border: `1px solid ${C.line}`, borderRadius: 10, padding: "8px 11px", marginBottom: 8 }}>
+            <Ruler size={14} color={C.fern} />
+            <input type="number" inputMode="decimal" min="0" value={rect.w} onChange={(e) => setRect((r) => ({ ...r, w: e.target.value }))} placeholder="width" style={{ ...inpS, width: 72 }} />
+            <span style={{ color: C.muted }}>×</span>
+            <input type="number" inputMode="decimal" min="0" value={rect.l} onChange={(e) => setRect((r) => ({ ...r, l: e.target.value }))} placeholder="depth" style={{ ...inpS, width: 72 }} />
+            <span style={{ fontSize: 12, color: C.muted }}>m{(Number(rect.w) > 0 && Number(rect.l) > 0) ? ` · ${Math.round(Number(rect.w) * Number(rect.l))} m²` : ""}</span>
+            <button onClick={addRect} disabled={!(Number(rect.w) > 0 && Number(rect.l) > 0)} style={{ ...btn(C.fern), padding: "6px 11px", fontSize: 12.5, opacity: (Number(rect.w) > 0 && Number(rect.l) > 0) ? 1 : .4 }}>Add</button>
+          </div>)}
+        {!pr && <p style={{ fontSize: 11.5, color: C.muted, margin: "0 0 8px", lineHeight: 1.5 }}>Set the property's real size in the property settings to see each break in m².</p>}
+
+        {/* the paddock, with each break drawn on it */}
+        <div style={{ maxWidth: `min(100%, calc(60vh * ${ar}))`, margin: "0 auto" }}>
+          <MapShell mapRef={wrapRef} drag={drag} bg={null} bgAR={null} defaultAR={pr ? `${pr.w} / ${pr.l}` : "4 / 3"} zoom={zoom} setZoom={setZoom} north={north} hemi={hemi}
+            onBg={tapMap} gray={data.grayBg !== false} lockTouch={adjust && !!sel}
+            crop={data.bg ? { bg: data.bg, ar: data.bgAR, region: { x: section.x, y: section.y, w: section.w, h: section.h } } : null}
+            placeholder={breaks.length === 0 && !draft && (
+              <div style={{ position: "absolute", inset: 0, display: "flex", alignItems: "center", justifyContent: "center", padding: 20, textAlign: "center", pointerEvents: "none" }}>
+                <div style={{ background: "rgba(245,243,234,.94)", border: `1px solid ${C.line}`, borderRadius: 12, padding: "12px 14px", maxWidth: 280, fontSize: 12.5, lineHeight: 1.5, color: C.ink }}>This is your paddock. Tap <strong>Draw break</strong> and tap the corners of the first strip.</div>
+              </div>)}>
+            <svg viewBox="0 0 100 100" preserveAspectRatio="none" style={{ position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: "none" }}>
+              {breaks.map((b) => { const st = breakState(b); const on = b.id === selId; const sty = BREAK_STYLE[st];
+                return <polygon key={b.id} data-break={b.id} points={b.pts.map((p) => p.join(",")).join(" ")} vectorEffect="non-scaling-stroke" fill={sty.fill} stroke={sty.stroke}
+                  strokeWidth={on ? 3.5 : 2} strokeDasharray={st === "planned" ? "6 4" : undefined} style={{ pointerEvents: draft ? "none" : "all", cursor: "pointer" }}
+                  onClick={(e) => { e.stopPropagation(); if (drag.moved()) return; setSelId(on ? null : b.id); setAdjust(false); }} />; })}
+              {draft && draft.pts.length > 1 && <polyline points={draft.pts.map((p) => p.join(",")).join(" ")} fill="none" stroke={C.harvest} strokeWidth={2.5} vectorEffect="non-scaling-stroke" strokeDasharray="5 3" />}
+              {draft && draft.pts.length > 2 && <line x1={draft.pts[draft.pts.length - 1][0]} y1={draft.pts[draft.pts.length - 1][1]} x2={draft.pts[0][0]} y2={draft.pts[0][1]} stroke={C.harvest} strokeWidth={1.5} vectorEffect="non-scaling-stroke" strokeDasharray="2 4" opacity=".7" />}
+            </svg>
+            {breaks.map((b, i) => { const [cx, cy] = polyCentre(b.pts); const st = breakState(b); const on = b.id === selId; const showText = on || st === "active";
+              return (
+                <div key={b.id} style={{ position: "absolute", left: `${cx}%`, top: `${cy}%`, transform: "translate(-50%,-50%)", pointerEvents: "none", display: "flex", flexDirection: "column", alignItems: "center", gap: 2, maxWidth: "46%" }}>
+                  <span style={{ minWidth: 20, height: 20, borderRadius: 10, padding: "0 5px", boxSizing: "border-box", background: st === "active" ? C.fern : "rgba(255,255,255,.92)", color: st === "active" ? "#fff" : C.fernDk, border: `1.5px solid ${BREAK_STYLE[st].stroke}`, fontSize: 11, fontWeight: 700, display: "flex", alignItems: "center", justifyContent: "center" }}>{i + 1}</span>
+                  {showText && <span style={{ fontSize: 10.5, fontWeight: 600, color: "#fff", textShadow: "0 1px 3px rgba(0,0,0,.8)", textAlign: "center", lineHeight: 1.2 }}>{b.name}{st === "active" ? ` · day ${breakDay(b, today)}` : st === "grazed" ? ` · ${restText(breakLastOut(b), today)}` : ""}</span>}
+                </div>); })}
+            {draft && draft.pts.map((p, i) => <span key={i} style={{ position: "absolute", left: `${p[0]}%`, top: `${p[1]}%`, width: i === draft.pts.length - 1 ? 14 : 10, height: i === draft.pts.length - 1 ? 14 : 10, borderRadius: "50%", background: C.harvest, border: "2px solid #fff", transform: "translate(-50%,-50%)", pointerEvents: "none", boxSizing: "border-box" }} />)}
+            {adjust && sel && !draft && sel.pts.map((p, i) => (
+              <div key={i} data-corner={i} onPointerDown={(e) => drag.onPointerDown(e, { id: `${sel.id}|${i}`, x: p[0], y: p[1], w: 0, h: 0 }, "move")}
+                style={{ position: "absolute", left: `${p[0]}%`, top: `${p[1]}%`, width: 30, height: 30, transform: "translate(-50%,-50%)", display: "flex", alignItems: "center", justifyContent: "center", cursor: "move", touchAction: "none", zIndex: 4 }}>
+                <span style={{ width: 16, height: 16, borderRadius: "50%", background: C.harvest, border: "2.5px solid #fff", boxShadow: "0 1px 4px rgba(0,0,0,.5)" }} />
+              </div>))}
+          </MapShell>
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", margin: "8px 0 8px" }}>
+          <p style={{ fontSize: 12, color: C.muted, margin: 0, flex: "1 1 180px" }}>{draft ? "Drawing — tap on the paddock to place corners." : adjust ? "Drag a corner dot to reshape the break, then tap Done." : breaks.length ? "Tap a break on the map or in the list to select it." : ""}</p>
+          {adjust && !draft && <button onClick={() => setAdjust(false)} style={{ ...btn(C.harvest), padding: "7px 13px" }}><Check size={14} /> Done</button>}
+        </div>
+
+        {/* list of breaks */}
+        {breaks.length > 0 && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 10 }}>
+            {breaks.map((b, i) => { const st = breakState(b); const m2 = m2Of(b); const on = b.id === selId; const lo = breakLastOut(b); const sty = BREAK_STYLE[st];
+              const status = st === "active" ? `grazing · day ${breakDay(b, today)}${b.planDays ? ` of ${b.planDays}` : ""}` : st === "grazed" ? `${restText(lo, today)}` : "planned";
+              return (
+                <button key={b.id} onClick={() => { setSelId(on ? null : b.id); setAdjust(false); }}
+                  style={{ display: "flex", alignItems: "center", gap: 9, textAlign: "left", cursor: "pointer", border: `1px solid ${on ? hexA(C.fern, .55) : C.line}`, background: on ? hexA(C.fern, .08) : C.panel, borderRadius: 9, padding: "7px 10px" }}>
+                  <span style={{ width: 22, height: 22, borderRadius: 11, flexShrink: 0, background: st === "active" ? C.fern : sty.fill, color: st === "active" ? "#fff" : C.fernDk, border: `1.5px solid ${sty.stroke}`, fontSize: 11.5, fontWeight: 700, display: "flex", alignItems: "center", justifyContent: "center" }}>{i + 1}</span>
+                  <span style={{ flex: 1, fontSize: 13, fontWeight: 600, color: C.ink }}>{b.name}</span>
+                  <span style={{ fontSize: 11.5, color: st === "active" ? C.fernDk : C.muted, fontWeight: st === "active" ? 700 : 400 }}>{status}{m2 ? ` · ${m2} m²` : ` · ${pctOf(b)}%`}</span>
+                </button>); })}
+          </div>)}
+
+        {/* the selected break */}
+        {sel && !draft && (() => { const st = breakState(sel); const m2 = m2Of(sel); const isAct = st === "active"; const sd = dueTxt(sel); const passes = sel.passes || []; return (
+          <div style={{ background: C.panel2, border: `1px solid ${C.line}`, borderRadius: 10, padding: "10px 11px" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 6 }}>
+              <input value={sel.name} onChange={(e) => patchB(sel.id, { name: e.target.value })} style={nameInput} />
+              <span style={{ ...chip, fontSize: 11, border: "none", background: hexA(BREAK_STYLE[st].stroke, .15), color: BREAK_STYLE[st].stroke }}>{st === "active" ? "grazing now" : st === "grazed" ? restText(breakLastOut(sel), today) : "planned"}</span>
+            </div>
+            <div style={{ fontSize: 12, color: C.muted, marginBottom: 8 }}>
+              {m2 ? `${m2} m² · ` : ""}{pctOf(sel)}% of the paddock{sd && isAct ? ` · ${sd}` : ""}
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
+              <span style={{ fontSize: 12.5, color: C.fernDk, fontWeight: 600 }}>Plan to graze for</span>
+              <NumApplyField value={sel.planDays || ""} unit="days" title="How long you expect the stock to be on this break" onApply={(n) => patchB(sel.id, { planDays: Math.max(1, Math.round(n)) })} />
+              {sel.planDays ? <button onClick={() => patchB(sel.id, { planDays: null })} style={linkBtn}>clear</button> : null}
+            </div>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: adjust ? 6 : 0 }}>
+              {!isAct && (act
+                ? <ConfirmButton onConfirm={() => startOn(sel.id)} style={btn(C.fern)} armedLabel={`Move fence to ${sel.name}?`}>Move the fence here</ConfirmButton>
+                : <button onClick={() => startOn(sel.id)} style={btn(C.fern)}>Start grazing here</button>)}
+              <button onClick={() => setAdjust(!adjust)} style={adjust ? btn(C.harvest) : btnOutline(C.fern)}><Move size={14} /> {adjust ? "Done" : "Adjust corners"}</button>
+              <button onClick={() => begin(sel.id)} style={btnOutline(C.fern)}>Redraw</button>
+              <ConfirmButton onConfirm={() => { upd((bs) => bs.filter((b) => b.id !== sel.id)); setSelId(null); setAdjust(false); }} style={btnOutline(C.beet)} armedLabel={passes.length ? "Delete break and its history?" : "Delete break?"}><Trash2 size={14} /> Delete</ConfirmButton>
+            </div>
+            {adjust && <p style={hint}>Drag a corner dot on the map. Nothing else moves.</p>}
+            {passes.length > 0 && (
+              <div style={{ marginTop: 10, borderTop: `1px solid ${C.line}`, paddingTop: 8 }}>
+                <div style={{ fontSize: 11.5, fontWeight: 700, color: C.muted, textTransform: "uppercase", letterSpacing: .5, marginBottom: 4 }}>Grazing history</div>
+                {passes.slice().reverse().map((p, i) => { const days = p.out ? daysBetween(p.in, p.out) : null;
+                  return <div key={i} style={{ fontSize: 12.5, color: C.ink, padding: "2px 0" }}>
+                    {fmtDate(p.in)} → {p.out ? fmtDate(p.out) : "now"} · {p.out ? (days <= 0 ? "same day" : `${days} day${days === 1 ? "" : "s"}`) : `day ${breakDay(sel, today)}`}{p.head ? ` · ${p.head} head` : ""}{(m2 && p.head) ? ` · ${Math.round(m2 / p.head * 10) / 10} m²/head` : ""}
+                  </div>; })}
+              </div>)}
+          </div>); })()}
+      </div>}
+    </div>
+  );
+}
+
 function MoveToggle({ on, onToggle }) {
   return <button onClick={onToggle} style={on ? btn(C.harvest) : btnOutline(C.fern)}><Move size={14} /> {on ? "Done moving" : "Move"}</button>;
 }
@@ -2353,7 +2599,7 @@ function ConfirmButton({ onConfirm, style, children, armedLabel = "Tap to confir
   useEffect(() => { if (!armed) return; const t = setTimeout(() => setArmed(false), 3000); return () => clearTimeout(t); }, [armed]);
   return (
     <button onClick={(e) => { e.stopPropagation(); if (armed) { setArmed(false); onConfirm(); } else setArmed(true); }}
-      style={armed ? { ...style, background: C.beet, color: "#fff", borderColor: C.beet } : style}>
+      style={armed ? { ...style, background: C.beet, color: "#fff", border: (style && style.border && style.border !== "none") ? `1px solid ${C.beet}` : (style && style.border) } : style}>
       {armed ? armedLabel : children}
     </button>);
 }
@@ -2481,6 +2727,7 @@ function StockPage({ data, setData, display, focusId, onBack, backLabel }) {
                 <KI size={18} color={k.color} />
                 <span style={{ flex: 1, fontFamily: display, fontSize: 16, fontWeight: 600, color: C.fernDk }}>{s.name}</span>
                 <span style={{ fontSize: 12, color: C.muted }}>{head} head</span>
+                {breakLabel(s) && <span style={{ ...chip, fontSize: 10.5, padding: "2px 8px", background: hexA(C.fern, .14), color: C.fernDk, border: "none" }}>{breakLabel(s)}</span>}
                 <span style={{ color: C.fern, fontSize: 15 }}>{on ? "▾" : "▸"}</span>
               </button>
               {on && <div style={{ padding: "0 12px 14px" }}>
@@ -2616,7 +2863,7 @@ function AreaStock({ data, setData, section, display }) {
       return { ...s, mobs: [...mobsList, nm] }; })) }));
     setOpenAnimal(null); setSelMobId(newId); };
 
-  const daysHere = (m) => Math.max(0, Math.round((Date.now() - new Date(m.placed).getTime()) / 86400000));
+  const daysHere = (m) => Math.max(0, daysBetween(m.placed, todayISO()));
   const selMob = mobs.find((m) => m.id === selMobId) || null;
   const sp = selMob ? SPECIES[selMob.species] : null;
   const allowed = selMob ? ((buildStock(data)[selMob.species]?.log) || Object.keys(STOCK_LOG)).filter((t) => !["birth", "death", "sold", "meat"].includes(t)) : [];
@@ -2653,6 +2900,7 @@ function AreaStock({ data, setData, section, display }) {
 
   return (
     <div>
+      {k.grazes && <PaddockBreaks data={data} setData={setData} section={section} />}
       <div style={{ display: "flex", gap: 16, flexWrap: "wrap", alignItems: "flex-start" }}>
         {/* LEFT — mobs, expanding inline */}
         <div style={{ flex: "1 1 340px", minWidth: 300 }}>
