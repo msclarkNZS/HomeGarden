@@ -468,7 +468,7 @@ function sectionCountLabel(s, all) {
 // ===================== persistence & helpers ======================
 // Bump APP_BUILD on every deploy — it's shown in the header & settings so you
 // can confirm the live site has refreshed to the latest version.
-const APP_BUILD = "2026-12-07 · build 151";
+const APP_BUILD = "2026-12-07 · build 152";
 const BUILD_NUM = Number((APP_BUILD.match(/build (\d+)/) || [])[1]) || 0;
 // SCHEMA_VERSION: raise this whenever saved data changes shape in a way an OLDER copy of the app would mangle (a new kind of area,
 // a new nesting rule…). Every save is stamped with it; a copy of the app that meets data from a newer layout refuses to save over it.
@@ -2388,6 +2388,7 @@ function PaddockBreaks({ data, setData, section }) {
   const today = todayISO();
   const pr = realOf(section.w, section.h, data.dimM);
   const head = (section.mobs || []).reduce((n, m) => n + mobHead(m), 0);
+  const stock = stockBadges(section); // the animals in this paddock — drawn inside the break they are grazing
   const m2Of = (b) => pr ? Math.round(polyArea(b.pts) * pr.w * pr.l) : null;
   const pctOf = (b) => Math.round(polyArea(b.pts) * 1000) / 10;
   const act = activeBreak(section);
@@ -2443,7 +2444,10 @@ function PaddockBreaks({ data, setData, section }) {
         {/* what's happening right now */}
         <div style={{ background: C.panel2, border: `1px solid ${C.line}`, borderRadius: 10, padding: "9px 11px", marginBottom: 10 }}>
           {act ? (<>
-            <div style={{ fontSize: 13.5, fontWeight: 700, color: C.fernDk }}>Grazing {act.name} · day {breakDay(act, today)}{act.planDays ? ` of ${act.planDays}` : ""}</div>
+            <div style={{ fontSize: 13.5, fontWeight: 700, color: C.fernDk, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <span>Grazing {act.name} · day {breakDay(act, today)}{act.planDays ? ` of ${act.planDays}` : ""}</span>
+              {stock.map((x) => <span key={x.sp} style={{ ...chip, fontSize: 12, padding: "2px 9px", background: hexA(C.fern, .12), color: C.fernDk, border: "none" }}>{x.emoji} {x.n}</span>)}
+            </div>
             <div style={{ fontSize: 12, color: C.muted, marginTop: 2 }}>
               since {fmtDate(lastPass(act).in)}{m2Of(act) ? ` · ${m2Of(act)} m²` : ""}{(lastPass(act).head && m2Of(act)) ? ` · ${Math.round(m2Of(act) / lastPass(act).head * 10) / 10} m² per animal` : ""}
               {actDue && <> · <strong style={{ color: breakDueIn(act, today) < 0 ? C.beet : C.harvest }}>{actDue}</strong></>}
@@ -2506,6 +2510,10 @@ function PaddockBreaks({ data, setData, section }) {
               return (
                 <div key={b.id} style={{ position: "absolute", left: `${cx}%`, top: `${cy}%`, transform: "translate(-50%,-50%)", pointerEvents: "none", display: "flex", flexDirection: "column", alignItems: "center", gap: 2, maxWidth: "46%" }}>
                   <span style={{ minWidth: 20, height: 20, borderRadius: 10, padding: "0 5px", boxSizing: "border-box", background: st === "active" ? C.fern : "rgba(255,255,255,.92)", color: st === "active" ? "#fff" : C.fernDk, border: `1.5px solid ${BREAK_STYLE[st].stroke}`, fontSize: 11, fontWeight: 700, display: "flex", alignItems: "center", justifyContent: "center" }}>{i + 1}</span>
+                  {st === "active" && stock.length > 0 && (
+                    <span data-stock-in-break={b.id} style={{ display: "inline-flex", flexWrap: "wrap", justifyContent: "center", gap: 4, background: "rgba(255,255,255,.92)", border: `1.5px solid ${BREAK_STYLE.active.stroke}`, borderRadius: 12, padding: "2px 8px" }}>
+                      {stock.map((x) => <span key={x.sp} style={{ display: "inline-flex", alignItems: "center", gap: 2, color: C.fernDk, fontSize: 12, fontWeight: 700 }}><span style={{ fontSize: 17, lineHeight: 1 }}>{x.emoji}</span>{x.n}</span>)}
+                    </span>)}
                   {showText && <span style={{ fontSize: 10.5, fontWeight: 600, color: "#fff", textShadow: "0 1px 3px rgba(0,0,0,.8)", textAlign: "center", lineHeight: 1.2 }}>{b.name}{st === "active" ? ` · day ${breakDay(b, today)}` : st === "grazed" ? ` · ${restText(breakLastOut(b), today)}` : ""}</span>}
                 </div>); })}
             {draft && draft.pts.map((p, i) => <span key={i} style={{ position: "absolute", left: `${p[0]}%`, top: `${p[1]}%`, width: i === draft.pts.length - 1 ? 14 : 10, height: i === draft.pts.length - 1 ? 14 : 10, borderRadius: "50%", background: C.harvest, border: "2px solid #fff", transform: "translate(-50%,-50%)", pointerEvents: "none", boxSizing: "border-box" }} />)}
@@ -2530,7 +2538,7 @@ function PaddockBreaks({ data, setData, section }) {
                 <button key={b.id} onClick={() => { setSelId(on ? null : b.id); setAdjust(false); }}
                   style={{ display: "flex", alignItems: "center", gap: 9, textAlign: "left", cursor: "pointer", border: `1px solid ${on ? hexA(C.fern, .55) : C.line}`, background: on ? hexA(C.fern, .08) : C.panel, borderRadius: 9, padding: "7px 10px" }}>
                   <span style={{ width: 22, height: 22, borderRadius: 11, flexShrink: 0, background: st === "active" ? C.fern : sty.fill, color: st === "active" ? "#fff" : C.fernDk, border: `1.5px solid ${sty.stroke}`, fontSize: 11.5, fontWeight: 700, display: "flex", alignItems: "center", justifyContent: "center" }}>{i + 1}</span>
-                  <span style={{ flex: 1, fontSize: 13, fontWeight: 600, color: C.ink }}>{b.name}</span>
+                  <span style={{ flex: 1, fontSize: 13, fontWeight: 600, color: C.ink }}>{b.name}{st === "active" && stock.length > 0 ? <span style={{ marginLeft: 6, fontWeight: 600 }}>{stock.map((x) => `${x.emoji}${x.n}`).join(" ")}</span> : null}</span>
                   <span style={{ fontSize: 11.5, color: st === "active" ? C.fernDk : C.muted, fontWeight: st === "active" ? 700 : 400 }}>{status}{m2 ? ` · ${m2} m²` : ` · ${pctOf(b)}%`}</span>
                 </button>); })}
           </div>)}
